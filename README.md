@@ -3,6 +3,7 @@
 > Zero-GC reactive debounce for `@zakkster/lite-signal`. Trailing and leading-edge variants, intent-guarded writes, synchronous emit, no per-change allocations.
 
 [![npm version](https://img.shields.io/npm/v/@zakkster/lite-debounce.svg?style=for-the-badge&color=latest)](https://www.npmjs.com/package/@zakkster/lite-debounce)
+[![sponsor](https://img.shields.io/badge/sponsor-PeshoVurtoleta-ea4aaa.svg?logo=github)](https://github.com/sponsors/PeshoVurtoleta)
 ![Zero-GC](https://img.shields.io/badge/Zero--GC-Hot%20path-00C853?style=for-the-badge&logo=leaf&logoColor=white)
 [![npm bundle size](https://img.shields.io/bundlephobia/minzip/@zakkster/lite-debounce?style=for-the-badge)](https://bundlephobia.com/result?p=@zakkster/lite-debounce)
 [![npm downloads](https://img.shields.io/npm/dm/@zakkster/lite-debounce?style=for-the-badge&color=blue)](https://www.npmjs.com/package/@zakkster/lite-debounce)
