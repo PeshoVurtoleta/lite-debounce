@@ -1,0 +1,70 @@
+{
+  "name": "@zakkster/lite-debounce",
+  "version": "1.1.0",
+  "description": "Zero-GC reactive debounce on @zakkster/lite-signal. Trailing and leading-edge variants. Intent-guarded, synchronous emit, no per-change allocations.",
+  "author": "Zahary Shinikchiev <shinikchiev@yahoo.com>",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "Debounce.js",
+    "DebounceLeading.js",
+    "_shared.js",
+    "README.md",
+    "CHANGELOG.md",
+    "llms.txt",
+    "LICENSE.txt"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:gc": "node --expose-gc --test test/*.test.js",
+    "bench": "node --expose-gc bench/benchmark.mjs",
+    "verify": "npm run test:gc && npm run bench"
+  },
+  "keywords": [
+    "debounce",
+    "signal",
+    "signals",
+    "reactive",
+    "zero-gc",
+    "zero-allocation",
+    "lite-signal",
+    "performance",
+    "twitch-extension"
+  ],
+  "peerDependencies": {
+    "@zakkster/lite-signal": "^1.2.0"
+  },
+  "devDependencies": {
+    "@zakkster/lite-signal": "^1.2.0",
+    "lodash.debounce": "^4.0.8"
+  },
+  "homepage": "https://github.com/PeshoVurtoleta/lite-debounce#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PeshoVurtoleta/lite-debounce.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PeshoVurtoleta/lite-debounce/issues",
+    "email": "shinikchiev@yahoo.com"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/PeshoVurtoleta"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false
+}

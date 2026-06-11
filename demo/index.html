@@ -1,0 +1,725 @@
+<!doctype html>
+<!--
+  @zakkster/lite-debounce 1.1 - interactive demo
+
+  Three-channel oscilloscope of the same noise source through:
+    RAW          - every source.set()
+    debounce     - trailing edge, configurable ms + maxWait
+    debounceLeading - leading edge, optional trailing
+
+  The demo is itself a zero-GC reference for the library: hot paths
+  (pointermove, source.set effect callbacks, the 60Hz painter) do ZERO
+  JS-heap allocations beyond the unavoidable Number->String conversion at
+  the DOM-text boundary, and those are dedupe-gated. All discipline:
+    - CHANNEL_KEYS pre-allocated (no Object.keys per frame)
+    - INV_WINDOW cached (multiply by inverse, not divide)
+    - Float64Array(4096) ring buffer per channel, head + bitmask (not modulo)
+    - Ring buffer initialized to -Infinity so the cutoff predicate works
+      from frame 1 (zero-init slots would draw as phantom pulses at t=0
+      during the first WINDOW_MS, tanking the GPU)
+    - PX_STRINGS[0..2000] lookup so pad-dot positioning allocates no strings
+    - padRect cached, refreshed on resize, with clientLeft/Top compensation
+      so the dot center lands ON the cursor (not 1px off from the border)
+    - getContext('2d') cached at fitCanvas time, not per frame
+    - All DOM updates moved into the 60Hz painter, not effect callbacks
+    - DOM dedupe via lastCount/lastReduce/lastDotX/Y/lastReadout JS caches
+-->
+<meta charset="utf-8">
+<title>@zakkster/lite-debounce - interactive demo</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+
+<script type="importmap">
+{
+    "imports": {
+        "@zakkster/lite-signal": "https://esm.sh/@zakkster/lite-signal@1.2.0"
+    }
+}
+
+</script>
+
+<style>
+    :root {
+        --bg: #06090b;
+        --panel: #0c1213;
+        --panel-2: #11191a;
+        --line: #1f2c2e;
+        --text: #c8d8d6;
+        --faint: #6f8786;
+        --raw: #ff5a55;
+        --thr: #34f5a3;
+        --raf: #ffc24d;
+        --disp: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    * {
+        box-sizing: border-box
+    }
+
+    html, body {
+        height: 100%
+    }
+
+    body {
+        margin: 0;
+        font-family: var(--disp);
+        background: var(--bg);
+        color: var(--text);
+        padding: 32px 20px 64px;
+    }
+
+    .wrap {
+        max-width: 1080px;
+        margin: 0 auto
+    }
+
+    .hero {
+        margin-bottom: 28px
+    }
+
+    .hero h1 {
+        margin: 0 0 6px;
+        font-size: 22px;
+        letter-spacing: .04em;
+        color: var(--text);
+    }
+
+    .hero p {
+        margin: 0;
+        color: var(--faint);
+        font-size: 13px;
+        line-height: 1.6;
+    }
+
+    .hero code {
+        color: var(--text);
+        background: var(--panel-2);
+        padding: 1px 6px;
+        border-radius: 3px
+    }
+
+    .card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 18px;
+    }
+
+    .card h2 {
+        margin: 0 0 14px;
+        font-size: 11px;
+        letter-spacing: .18em;
+        text-transform: uppercase;
+        color: var(--faint);
+    }
+
+    .noise {
+        display: grid;
+        grid-template-columns: 1.4fr 1fr;
+        gap: 16px;
+        margin-bottom: 18px;
+    }
+
+    @media (max-width: 720px) {
+        .noise {
+            grid-template-columns: 1fr
+        }
+    }
+
+    .pad {
+        position: relative;
+        background: var(--panel-2);
+        border: 1px dashed var(--line);
+        border-radius: 8px;
+        height: 200px;
+        cursor: crosshair;
+        overflow: hidden;
+    }
+
+    .pad::before {
+        content: "MOVE POINTER HERE";
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--faint);
+        font-family: var(--disp);
+        font-size: 12px;
+        letter-spacing: .15em;
+        pointer-events: none;
+    }
+
+    .pad.active::before {
+        content: ""
+    }
+
+    .pad-dot {
+        position: absolute;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--raw);
+        box-shadow: 0 0 12px var(--raw);
+        transform: translate(-50%, -50%);
+        transition: opacity .2s;
+        pointer-events: none;
+        opacity: 0;
+    }
+
+    .pad-readout {
+        position: absolute;
+        right: 10px;
+        bottom: 8px;
+        font-size: 11px;
+        color: var(--faint);
+        pointer-events: none;
+    }
+
+    .controls {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+    }
+
+    .row {
+        display: grid;
+        grid-template-columns: 110px 1fr 56px;
+        align-items: center;
+        gap: 10px;
+        font-size: 12px;
+    }
+
+    .row label {
+        color: var(--faint);
+        letter-spacing: .04em
+    }
+
+    .row .v {
+        color: var(--text);
+        text-align: right;
+        font-variant-numeric: tabular-nums
+    }
+
+    input[type=range] {
+        width: 100%;
+        accent-color: var(--thr)
+    }
+
+    .toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        user-select: none;
+    }
+
+    .toggle input {
+        width: 32px;
+        height: 18px;
+        accent-color: var(--thr)
+    }
+
+    .burst {
+        margin-top: 6px;
+        padding: 10px 12px;
+        background: transparent;
+        color: var(--raw);
+        border: 1px solid var(--raw);
+        border-radius: 6px;
+        font-family: var(--disp);
+        font-size: 11px;
+        letter-spacing: .12em;
+        text-transform: uppercase;
+        cursor: pointer;
+        transition: background .15s;
+    }
+
+    .burst:hover {
+        background: rgba(255, 90, 85, 0.08)
+    }
+
+    .burst:active {
+        background: rgba(255, 90, 85, 0.16)
+    }
+
+    .scopes {
+        display: grid;
+        gap: 14px;
+        margin-top: 18px
+    }
+
+    .scope {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 14px 18px;
+        display: grid;
+        grid-template-columns: 130px 1fr 100px 100px;
+        align-items: center;
+        gap: 16px;
+    }
+
+    @media (max-width: 720px) {
+        .scope {
+            grid-template-columns: 1fr 1fr;
+            grid-auto-rows: auto;
+            gap: 8px 16px
+        }
+
+        .scope .strip {
+            grid-column: 1 / -1;
+            order: 3
+        }
+
+        .scope .lbl {
+            order: 1
+        }
+
+        .scope .meter {
+            order: 2
+        }
+    }
+
+    .scope .lbl {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        letter-spacing: .04em;
+    }
+
+    .scope .lbl .name {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--text);
+        font-size: 13px
+    }
+
+    .scope .lbl .name .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        display: inline-block
+    }
+
+    .scope .lbl .desc {
+        color: var(--faint);
+        font-size: 10px;
+        letter-spacing: .06em
+    }
+
+    .scope .strip {
+        width: 100%;
+        height: 64px;
+        display: block
+    }
+
+    .scope .meter {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        align-items: center
+    }
+
+    .scope .meter .n {
+        font-size: 18px;
+        color: var(--text);
+        font-variant-numeric: tabular-nums
+    }
+
+    .scope .meter .lab {
+        font-size: 9px;
+        letter-spacing: .14em;
+        color: var(--faint);
+        text-transform: uppercase
+    }
+
+    .scope .meter.reduce .n {
+        color: var(--faint)
+    }
+</style>
+
+<body>
+<div class="wrap">
+
+    <div class="hero">
+        <h1>@zakkster/lite-debounce - interactive scope</h1>
+        <p>Move the pointer or drag the slider to drive the noise source. Three channels: <span
+                style="color:var(--raw)">RAW</span> mirrors every <code>source.set()</code>; <span
+                style="color:var(--thr)">debounce</span> fires once after the burst settles; <span
+                style="color:var(--raf)">debounceLeading</span> fires on the first change and locks out the rest.</p>
+    </div>
+
+    <div class="card">
+        <div class="noise">
+            <div>
+                <h2>Noise source</h2>
+                <div class="pad" id="pad">
+                    <div class="pad-dot" id="padDot"></div>
+                    <div class="pad-readout" id="padOut">x=0 y=0</div>
+                </div>
+            </div>
+            <div>
+                <h2>Controls</h2>
+                <div class="controls">
+                    <div class="row">
+                        <label for="ms">debounce ms</label>
+                        <input type="range" id="ms" min="0" max="800" step="10" value="200">
+                        <span class="v" id="msVal">200 ms</span>
+                    </div>
+                    <div class="row">
+                        <label for="maxWait">maxWait ms</label>
+                        <input type="range" id="maxWait" min="0" max="2000" step="50" value="0">
+                        <span class="v" id="maxWaitVal">off</span>
+                    </div>
+                    <div class="row">
+                        <label for="leadingMs">leading ms</label>
+                        <input type="range" id="leadingMs" min="0" max="800" step="10" value="200">
+                        <span class="v" id="leadingMsVal">200 ms</span>
+                    </div>
+                    <div class="row">
+                        <label>options</label>
+                        <label class="toggle"><input type="checkbox" id="trailingCb"> leading + trailing</label>
+                        <span></span>
+                    </div>
+                    <div class="row">
+                        <label for="slider">slider source</label>
+                        <input type="range" id="slider" min="0" max="100" value="50">
+                        <span></span>
+                    </div>
+                    <button class="burst" id="burst">Burst 1000 sync writes</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="scopes">
+        <div class="scope">
+            <div class="lbl">
+                <div class="name"><span class="dot" style="background:var(--raw)"></span> RAW</div>
+                <div class="desc">every source.set()</div>
+            </div>
+            <canvas class="strip" id="cvRaw"></canvas>
+            <div class="meter">
+                <div class="n" id="rawN">0</div>
+                <div class="lab">emissions</div>
+            </div>
+            <div class="meter reduce">
+                <div class="n" id="rawReduce">-</div>
+                <div class="lab">reduction</div>
+            </div>
+        </div>
+        <div class="scope">
+            <div class="lbl">
+                <div class="name"><span class="dot" style="background:var(--thr)"></span> debounce</div>
+                <div class="desc" id="thrDesc">200ms trailing</div>
+            </div>
+            <canvas class="strip" id="cvThr"></canvas>
+            <div class="meter">
+                <div class="n" id="thrN">0</div>
+                <div class="lab">emissions</div>
+            </div>
+            <div class="meter reduce">
+                <div class="n" id="thrReduce">-</div>
+                <div class="lab">reduction</div>
+            </div>
+        </div>
+        <div class="scope">
+            <div class="lbl">
+                <div class="name"><span class="dot" style="background:var(--raf)"></span> debounceLeading</div>
+                <div class="desc" id="rafDesc">200ms leading</div>
+            </div>
+            <canvas class="strip" id="cvRaf"></canvas>
+            <div class="meter">
+                <div class="n" id="rafN">0</div>
+                <div class="lab">emissions</div>
+            </div>
+            <div class="meter reduce">
+                <div class="n" id="rafReduce">-</div>
+                <div class="lab">reduction</div>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<script type="module">
+    import {signal, effect} from "@zakkster/lite-signal";
+    import {debounce, debounceLeading} from "../index.js";
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  Zero-GC demo discipline (same as the lite-throttle demo)
+    // ═══════════════════════════════════════════════════════════════════
+
+    const $ = (id) => document.getElementById(id);
+    const pad = $('pad'), padDot = $('padDot'), padOut = $('padOut');
+    const msR = $('ms'), msVal = $('msVal');
+    const maxWaitR = $('maxWait'), maxWaitVal = $('maxWaitVal');
+    const leadingMsR = $('leadingMs'), leadingMsVal = $('leadingMsVal');
+    const trailingCb = $('trailingCb');
+    const slider = $('slider'), burstBtn = $('burst');
+    const thrDesc = $('thrDesc'), rafDesc = $('rafDesc');
+
+    // ── Pre-allocated constants ─────────────────────────────────────────
+    const RING_SIZE = 4096;
+    const RING_MASK = RING_SIZE - 1;
+    const WINDOW_MS = 4000;
+    const INV_WINDOW = 1 / WINDOW_MS;
+    const CHANNEL_KEYS = ['raw', 'thr', 'raf'];
+    const DASH_STR = '-';
+
+    // ── Pre-allocated string tables ─────────────────────────────────────
+    const PCT_STRINGS = new Array(101);
+    for (let i = 0; i <= 100; i++) PCT_STRINGS[i] = i + '%';
+    const PX_STRINGS = new Array(2001);     // generous; pad is ~620px wide on default layout
+    for (let i = 0; i <= 2000; i++) PX_STRINGS[i] = i + 'px';
+
+    // ── Pulse ring buffers ──────────────────────────────────────────────
+    // Sentinel: -Infinity, so the painter's `t <= cutoff` predicate skips
+    // empty slots from frame 1 even when `cutoff = now - WINDOW_MS` is
+    // negative (page age < WINDOW_MS).
+    const pulseBuffers = {
+        raw: new Float64Array(RING_SIZE).fill(-Infinity),
+        thr: new Float64Array(RING_SIZE).fill(-Infinity),
+        raf: new Float64Array(RING_SIZE).fill(-Infinity),
+    };
+    const pulseHeads = {raw: 0, thr: 0, raf: 0};
+
+    // ── Canvas + meter refs ─────────────────────────────────────────────
+    const cv = {
+        raw: {canvas: $('cvRaw'), ctx: null, w: 0, h: 0, color: '#ff5a55'},
+        thr: {canvas: $('cvThr'), ctx: null, w: 0, h: 0, color: '#34f5a3'},
+        raf: {canvas: $('cvRaf'), ctx: null, w: 0, h: 0, color: '#ffc24d'},
+    };
+    const meterN = {raw: $('rawN'), thr: $('thrN'), raf: $('rafN')};
+    const meterReduce = {raw: $('rawReduce'), thr: $('thrReduce'), raf: $('rafReduce')};
+    const counts = {raw: 0, thr: 0, raf: 0};
+    const lastCount = {raw: -1, thr: -1, raf: -1};
+    const lastReduce = {raw: '', thr: '', raf: ''};
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Cached pad rect (refreshed on resize). clientLeft/Top adjusts for the
+    // 1px dashed border so the dot center lands exactly on the cursor.
+    let padRectLeft = 0, padRectTop = 0;
+
+    function refreshPadRect() {
+        const r = pad.getBoundingClientRect();
+        padRectLeft = r.left + pad.clientLeft;
+        padRectTop = r.top + pad.clientTop;
+    }
+
+    let padX = 0, padY = 0;
+    let lastDotX = -1, lastDotY = -1;
+    let lastReadout = '';
+    let seq = 0;
+
+    // ── Source + debounced views ────────────────────────────────────────
+    const source = signal(0);
+    let dbcApi = null, dblApi = null;
+    let dbcStopWatch = null, dblStopWatch = null;
+
+    function rebuildDebounces() {
+        if (dbcStopWatch) dbcStopWatch();
+        if (dblStopWatch) dblStopWatch();
+        if (dbcApi) dbcApi.dispose();
+        if (dblApi) dblApi.dispose();
+
+        const ms = +msR.value;
+        const maxWait = +maxWaitR.value;
+        const leadMs = +leadingMsR.value;
+        const trailing = trailingCb.checked;
+
+        dbcApi = debounce(() => source(), ms, {maxWait});
+        dblApi = debounceLeading(() => source(), leadMs, {trailing});
+
+        // Hot-path effect callbacks: counter increment + ring-buffer write.
+        // No DOM, no template literals, no Object.keys. DOM updates batched
+        // into paintAll at 60Hz.
+        dbcStopWatch = effect(() => {
+            dbcApi();
+            counts.thr++;
+            const head = pulseHeads.thr;
+            pulseBuffers.thr[head] = performance.now();
+            pulseHeads.thr = (head + 1) & RING_MASK;
+        });
+        dblStopWatch = effect(() => {
+            dblApi();
+            counts.raf++;
+            const head = pulseHeads.raf;
+            pulseBuffers.raf[head] = performance.now();
+            pulseHeads.raf = (head + 1) & RING_MASK;
+        });
+
+        thrDesc.textContent = ms + 'ms trailing' + (maxWait > 0 ? (' + maxWait ' + maxWait + 'ms') : '');
+        rafDesc.textContent = leadMs + 'ms ' + (trailing ? 'leading + trailing' : 'leading-only');
+    }
+
+    // RAW effect: same hot-path discipline as the debounced ones.
+    effect(() => {
+        source();
+        counts.raw++;
+        const head = pulseHeads.raw;
+        pulseBuffers.raw[head] = performance.now();
+        pulseHeads.raw = (head + 1) & RING_MASK;
+    });
+
+    // ── 60Hz painter ────────────────────────────────────────────────────
+    function paintAll() {
+        const now = performance.now();
+        const cutoff = now - WINDOW_MS;
+
+        for (let ci = 0; ci < CHANNEL_KEYS.length; ci++) {
+            const k = CHANNEL_KEYS[ci];
+            const c = cv[k];
+            const ctx = c.ctx;
+            const w = c.w, h = c.h;
+
+            // Clear + baseline
+            ctx.fillStyle = '#0a1011';
+            ctx.fillRect(0, 0, w, h);
+            ctx.strokeStyle = '#13211f';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, h * 0.5);
+            ctx.lineTo(w, h * 0.5);
+            ctx.stroke();
+
+            // Pulses from ring buffer
+            const buf = pulseBuffers[k];
+            ctx.strokeStyle = c.color;
+            ctx.lineWidth = 1.5;
+            ctx.shadowColor = c.color;
+            ctx.shadowBlur = 4;
+            for (let i = 0; i < RING_SIZE; i++) {
+                const t = buf[i];
+                if (t <= cutoff) continue;        // -Infinity sentinel + stale pulses
+                const age = now - t;
+                const ageRatio = age * INV_WINDOW;
+                const x = w - ageRatio * w;
+                const fade = 1 - ageRatio;
+                ctx.globalAlpha = fade < 0.18 ? 0.18 : fade;
+                ctx.beginPath();
+                ctx.moveTo(x, 8);
+                ctx.lineTo(x, h - 8);
+                ctx.stroke();
+            }
+            ctx.globalAlpha = 1;
+            ctx.shadowBlur = 0;
+
+            if (counts[k] !== lastCount[k]) {
+                meterN[k].textContent = counts[k];
+                lastCount[k] = counts[k];
+            }
+        }
+
+        // Reduction % relative to RAW (lookup-table; zero string alloc)
+        const raw = counts.raw;
+        if (raw === 0) {
+            if (lastReduce.thr !== DASH_STR) {
+                meterReduce.thr.textContent = DASH_STR;
+                lastReduce.thr = DASH_STR;
+            }
+            if (lastReduce.raf !== DASH_STR) {
+                meterReduce.raf.textContent = DASH_STR;
+                lastReduce.raf = DASH_STR;
+            }
+        } else {
+            for (let i = 1; i < CHANNEL_KEYS.length; i++) {
+                const k = CHANNEL_KEYS[i];
+                let r = (100 - (counts[k] * 100 / raw)) | 0;
+                if (r < 0) r = 0; else if (r > 100) r = 100;
+                const s = PCT_STRINGS[r];
+                if (lastReduce[k] !== s) {
+                    meterReduce[k].textContent = s;
+                    lastReduce[k] = s;
+                }
+            }
+        }
+        if (lastCount.raw !== counts.raw) {
+            const rs = raw === 0 ? DASH_STR : (raw + ' src');
+            if (lastReduce.raw !== rs) {
+                meterReduce.raw.textContent = rs;
+                lastReduce.raw = rs;
+            }
+        }
+
+        // Pad dot + readout at 60Hz from cached pointer state
+        const px = padX | 0, py = padY | 0;
+        if (px !== lastDotX || py !== lastDotY) {
+            padDot.style.left = (px >= 0 && px < PX_STRINGS.length) ? PX_STRINGS[px] : (px + 'px');
+            padDot.style.top = (py >= 0 && py < PX_STRINGS.length) ? PX_STRINGS[py] : (py + 'px');
+            lastDotX = px;
+            lastDotY = py;
+            const r = 'x=' + px + ' y=' + py;
+            if (r !== lastReadout) {
+                padOut.textContent = r;
+                lastReadout = r;
+            }
+        }
+
+        requestAnimationFrame(paintAll);
+    }
+
+    // ── Inputs ──────────────────────────────────────────────────────────
+    pad.addEventListener('pointermove', (e) => {
+        padX = e.clientX - padRectLeft;
+        padY = e.clientY - padRectTop;
+        pad.classList.add('active');
+        padDot.style.opacity = '1';
+        source.set(++seq);
+    });
+    pad.addEventListener('pointerleave', () => {
+        padDot.style.opacity = '0';
+    });
+    slider.addEventListener('input', () => {
+        source.set(++seq);
+    });
+    burstBtn.addEventListener('click', () => {
+        for (let i = 0; i < 1000; i++) source.set(++seq);
+    });
+    msR.addEventListener('input', () => {
+        msVal.textContent = msR.value + ' ms';
+        rebuildDebounces();
+    });
+    maxWaitR.addEventListener('input', () => {
+        const v = +maxWaitR.value;
+        maxWaitVal.textContent = v === 0 ? 'off' : (v + ' ms');
+        rebuildDebounces();
+    });
+    leadingMsR.addEventListener('input', () => {
+        leadingMsVal.textContent = leadingMsR.value + ' ms';
+        rebuildDebounces();
+    });
+    trailingCb.addEventListener('change', rebuildDebounces);
+
+    // ── Boot ────────────────────────────────────────────────────────────
+    function fitCanvas(c) {
+        const r = c.canvas.getBoundingClientRect();
+        c.canvas.width = r.width * dpr;
+        c.canvas.height = r.height * dpr;
+        c.ctx = c.canvas.getContext('2d');
+        c.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        c.w = r.width;
+        c.h = r.height;
+    }
+
+    function fitAll() {
+        for (let i = 0; i < CHANNEL_KEYS.length; i++) fitCanvas(cv[CHANNEL_KEYS[i]]);
+        refreshPadRect();
+    }
+
+    fitAll();
+    window.addEventListener('resize', fitAll);
+
+    rebuildDebounces();
+    // Wipe everything the initial subscribe fires put into the buffers/counters.
+    counts.raw = counts.thr = counts.raf = 0;
+    pulseBuffers.raw.fill(-Infinity);
+    pulseBuffers.thr.fill(-Infinity);
+    pulseBuffers.raf.fill(-Infinity);
+    pulseHeads.raw = pulseHeads.thr = pulseHeads.raf = 0;
+    requestAnimationFrame(paintAll);
+</script>
+</body>
